@@ -1,0 +1,28 @@
+WIDTH=16;
+DEPTH=2048;
+
+ADDRESS_RADIX=HEX;
+DATA_RADIX=HEX;
+
+CONTENT BEGIN
+0000: 9000; --     IN      Switches
+0001: 3812; --     AND     Mask1
+0002: 7000; --     JZERO   WaitStart
+0003: 1806; --     LOADI   6
+0004: 98C1; --     OUT     ADCControl
+0005: 90C2; --     IN      ADCStatus
+0006: 3812; --     AND     Mask1
+0007: 7005; --     JZERO   WaitDone
+0008: 9000; --     IN      Switches
+0009: 3812; --     AND     Mask1
+000A: 700E; --     JZERO   Paused        ; SW0 off -> pause
+000B: 90C0; --     IN      ADCData       ; read frequency from peripheral
+000C: 9804; --     OUT     Hex0          ; show on hex displays
+000D: 5808; --     JUMP    Display
+000E: 9000; --     IN      Switches
+000F: 3812; --     AND     Mask1
+0010: 700E; --     JZERO   Paused
+0011: 5808; --     JUMP    Display
+0012: 0001; -- Mask1:   DW  &H0001
+[0013..07FF] : 0000; -- [empty memory]
+END;

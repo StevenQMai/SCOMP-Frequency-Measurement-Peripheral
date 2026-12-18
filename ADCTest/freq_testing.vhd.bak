@@ -1,0 +1,616 @@
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+-- ==========================================================================
+--  ADC_Peripheral  –  1024-sample capture  +  hardware frequency detection
+--
+--  Frequency detection algorithm (runs automatically after buffer fills):
+--
+--    Pass 1 (1024 clocks) – Sum all samples to compute DC offset (average).
+--    Pass 2 (1024 clocks) – Schmitt-trigger zero-crossing detector with
+--             configurable hysteresis.  Counts rising crossings and records
+--             the sample indices of the first and last crossings.
+--    Divide  (48 clocks)  – Sequential restoring divider computes:
+--
+--        freq_tenths = (CLK_FREQ * 10 * full_cycles)
+--                    / (rate_divider  * sample_span)
+--
+--             where  full_cycles = crossings – 1
+--                    sample_span = last_crossing_idx – first_crossing_idx
+--
+--  Register map (active accent addresses):
+--    0x180  CONTROL    W   bit 0 = start capture, bit 1 = clear/reset
+--    0x181  DATA       R   next sample value (auto-increments read pointer)
+--    0x182  STATUS     R   bit 0 = running, bit 1 = done, bit 2 = processing
+--    0x183  COUNT      R   number of samples captured
+--    0x184  RATE       W   sample-rate clock divider (default 1525 → ~32.8 kHz)
+--    0x185  FREQ       R   detected frequency in tenths of Hz (4400 = 440.0 Hz)
+--    0x186  SPAN       R   sample span between first & last rising crossing
+--    0x187  CROSSINGS  R   number of rising zero crossings detected
+--
+--  Accuracy notes:
+--    At 32.8 kHz sample rate, a 440 Hz tone produces ~74 samples/period and
+--    ~13 full cycles in 1024 samples.  The measurement error from sample
+--    quantisation is ≈ 1/(span) ≈ 0.1 %, which is roughly 1–2 cents — good
+--    enough for a chromatic tuner.  Lower frequencies get fewer cycles but
+--    the span stays large, so accuracy degrades gracefully.
+-- ==========================================================================
+
+entity ADC_Peripheral is
+    generic (
+        CLK_FREQ   : integer := 50000000;  -- system clock in Hz (DE10 = 50 MHz)
+        HYSTERESIS : integer := 50         -- noise band in ADC LSBs (out of 4096)
+    );
+    port (
+        clk      : in    std_logic;
+        resetn   : in    std_logic;
+        IO_ADDR  : in    std_logic_vector(10 downto 0);
+        IO_READ  : in    std_logic;
+        IO_WRITE : in    std_logic;
+        IO_DATA  : inout std_logic_vector(15 downto 0);
+
+        ADC_SCLK : out   std_logic;
+        ADC_CONV : out   std_logic;
+        ADC_SDI  : out   std_logic;
+        ADC_SDO  : in    std_logic
+    );
+end ADC_Peripheral;
+
+architecture a of ADC_Peripheral is
+
+    -- =====================================================================
+    --  Address constants
+    -- =====================================================================
+    constant ADDR_CONTROL   : std_logic_vector(10 downto 0) := "00011000000";
+    constant ADDR_DATA      : std_logic_vector(10 downto 0) := "00011000001";
+    constant ADDR_STATUS    : std_logic_vector(10 downto 0) := "00011000010";
+    constant ADDR_COUNT     : std_logic_vector(10 downto 0) := "00011000011";
+    constant ADDR_RATE      : std_logic_vector(10 downto 0) := "00011000100";
+    constant ADDR_FREQ      : std_logic_vector(10 downto 0) := "00011000101";
+    constant ADDR_SPAN      : std_logic_vector(10 downto 0) := "00011000110";
+    constant ADDR_CROSSINGS : std_logic_vector(10 downto 0) := "00011000111";
+
+    -- =====================================================================
+    --  Address-decode strobes
+    -- =====================================================================
+    signal control_write_select  : std_logic;
+    signal data_read_select      : std_logic;
+    signal status_read_select    : std_logic;
+    signal count_read_select     : std_logic;
+    signal rate_write_select     : std_logic;
+    signal freq_read_select      : std_logic;
+    signal span_read_select      : std_logic;
+    signal crossings_read_select : std_logic;
+
+    -- =====================================================================
+    --  Sample buffer & pointers
+    -- =====================================================================
+    type buffer_type is array (0 to 1023) of std_logic_vector(15 downto 0);
+    signal sample_buffer : buffer_type;
+    signal write_pointer : unsigned(9 downto 0);
+    signal read_pointer  : unsigned(9 downto 0);
+    signal sample_count  : unsigned(9 downto 0);
+
+    -- =====================================================================
+    --  Top-level state
+    -- =====================================================================
+    type state_type is (IDLE, RUNNING, PROCESSING, DONE);
+    signal state : state_type;
+
+    -- =====================================================================
+    --  Sample-rate tick generator
+    -- =====================================================================
+    signal rate_divider : unsigned(15 downto 0);
+    signal rate_counter : unsigned(15 downto 0);
+    signal sample_tick  : std_logic;
+
+    -- =====================================================================
+    --  ADC SPI sequencer
+    -- =====================================================================
+    signal adc_start : std_logic;
+    signal adc_busy  : std_logic;
+    signal adc_data  : std_logic_vector(11 downto 0);
+
+    type sequence_type is (SEQ_IDLE, SEQ_START, SEQ_WAIT, SEQ_STORE);
+    signal adc_sequence : sequence_type;
+
+    -- =====================================================================
+    --  Control pulses
+    -- =====================================================================
+    signal start_capture : std_logic;
+    signal clear_buffer  : std_logic;
+
+    -- =====================================================================
+    --  Bus output
+    -- =====================================================================
+    signal output_data     : std_logic_vector(15 downto 0);
+    signal output_enable   : std_logic;
+    signal status_register : std_logic_vector(15 downto 0);
+
+    -- =====================================================================
+    --  Frequency-detection processing state machine
+    -- =====================================================================
+    type proc_state_type is (
+        P_IDLE,        -- waiting
+        P_SUM,         -- pass 1: accumulate all sample values
+        P_AVG,         -- compute DC offset and thresholds
+        P_SCAN_INIT,   -- load sample[0], initialise Schmitt state
+        P_SCAN,        -- pass 2: rising zero-crossing detection
+        P_CALC,        -- prepare divider operands
+        P_DIV,         -- 48-clock sequential restoring divider
+        P_STORE,       -- latch frequency result
+        P_FINISH       -- transition to DONE
+    );
+    signal proc_state : proc_state_type;
+
+    signal scan_index      : unsigned(9 downto 0);
+    signal sample_sum      : unsigned(21 downto 0);   -- max 1024 × 4095
+    signal dc_offset       : unsigned(11 downto 0);
+    signal is_above        : std_logic;                -- Schmitt trigger state
+    signal thresh_high     : unsigned(11 downto 0);
+    signal thresh_low      : unsigned(11 downto 0);
+
+    signal crossing_count  : unsigned(9 downto 0);
+    signal first_cross_idx : unsigned(9 downto 0);
+    signal last_cross_idx  : unsigned(9 downto 0);
+
+    -- Divider (48-bit restoring)
+    signal div_numerator   : unsigned(47 downto 0);
+    signal div_denominator : unsigned(47 downto 0);
+    signal div_quotient    : unsigned(47 downto 0);
+    signal div_remainder   : unsigned(47 downto 0);
+    signal div_counter     : integer range 0 to 47;
+
+    -- Result registers readable by CPU
+    signal freq_result      : std_logic_vector(15 downto 0);
+    signal span_result      : std_logic_vector(15 downto 0);
+    signal crossings_result : std_logic_vector(15 downto 0);
+
+    -- =====================================================================
+    --  LTC2308 SPI controller
+    -- =====================================================================
+    component LTC2308_ctrl is
+        generic (CLK_DIV : integer := 1);
+        port (
+            clk     : in  std_logic;
+            nrst    : in  std_logic;
+            start   : in  std_logic;
+            rx_data : out std_logic_vector(11 downto 0);
+            busy    : out std_logic;
+            sclk    : out std_logic;
+            conv    : out std_logic;
+            mosi    : out std_logic;
+            miso    : in  std_logic
+        );
+    end component;
+
+begin
+
+    -- =================================================================
+    --  SPI controller instance
+    -- =================================================================
+    spi_controller : LTC2308_ctrl
+        generic map (CLK_DIV => 1)
+        port map (
+            clk     => clk,
+            nrst    => resetn,
+            start   => adc_start,
+            rx_data => adc_data,
+            busy    => adc_busy,
+            sclk    => ADC_SCLK,
+            conv    => ADC_CONV,
+            mosi    => ADC_SDI,
+            miso    => ADC_SDO
+        );
+
+    -- =================================================================
+    --  Address decode
+    -- =================================================================
+    control_write_select  <= '1' when IO_ADDR = ADDR_CONTROL   and IO_WRITE = '1' else '0';
+    data_read_select      <= '1' when IO_ADDR = ADDR_DATA      and IO_READ  = '1' else '0';
+    status_read_select    <= '1' when IO_ADDR = ADDR_STATUS     and IO_READ  = '1' else '0';
+    count_read_select     <= '1' when IO_ADDR = ADDR_COUNT      and IO_READ  = '1' else '0';
+    rate_write_select     <= '1' when IO_ADDR = ADDR_RATE       and IO_WRITE = '1' else '0';
+    freq_read_select      <= '1' when IO_ADDR = ADDR_FREQ       and IO_READ  = '1' else '0';
+    span_read_select      <= '1' when IO_ADDR = ADDR_SPAN       and IO_READ  = '1' else '0';
+    crossings_read_select <= '1' when IO_ADDR = ADDR_CROSSINGS  and IO_READ  = '1' else '0';
+
+    -- =================================================================
+    --  Status register
+    -- =================================================================
+    status_register(0)           <= '1' when state = RUNNING    else '0';
+    status_register(1)           <= '1' when state = DONE       else '0';
+    status_register(2)           <= '1' when state = PROCESSING else '0';
+    status_register(15 downto 3) <= (others => '0');
+
+    -- =================================================================
+    --  Read multiplexer
+    -- =================================================================
+    output_enable <= data_read_select      or status_read_select or count_read_select
+                     or freq_read_select   or span_read_select   or crossings_read_select;
+
+    output_data <=
+        sample_buffer(to_integer(read_pointer))    when data_read_select      = '1' else
+        status_register                             when status_read_select    = '1' else
+        std_logic_vector(resize(sample_count, 16))  when count_read_select     = '1' else
+        freq_result                                 when freq_read_select      = '1' else
+        span_result                                 when span_read_select      = '1' else
+        crossings_result                            when crossings_read_select = '1' else
+        (others => '0');
+
+    IO_DATA <= output_data when output_enable = '1' else (others => 'Z');
+
+    -- =================================================================
+    --  Control register writes (start / clear / rate)
+    -- =================================================================
+    process (clk, resetn)
+    begin
+        if resetn = '0' then
+            start_capture <= '0';
+            clear_buffer  <= '0';
+            rate_divider  <= to_unsigned(1525, 16);  -- ~32.8 kHz at 50 MHz
+        elsif rising_edge(clk) then
+            start_capture <= '0';
+            clear_buffer  <= '0';
+            if control_write_select = '1' then
+                if IO_DATA(0) = '1' then start_capture <= '1'; end if;
+                if IO_DATA(1) = '1' then clear_buffer  <= '1'; end if;
+            end if;
+            if rate_write_select = '1' then
+                rate_divider <= unsigned(IO_DATA);
+            end if;
+        end if;
+    end process;
+
+    -- =================================================================
+    --  Sample-rate tick generator
+    -- =================================================================
+    process (clk, resetn)
+    begin
+        if resetn = '0' then
+            rate_counter <= (others => '0');
+            sample_tick  <= '0';
+        elsif rising_edge(clk) then
+            sample_tick <= '0';
+            if state = RUNNING then
+                if rate_counter = rate_divider - 1 then
+                    rate_counter <= (others => '0');
+                    sample_tick  <= '1';
+                else
+                    rate_counter <= rate_counter + 1;
+                end if;
+            else
+                rate_counter <= (others => '0');
+            end if;
+        end if;
+    end process;
+
+    -- =================================================================
+    --  Main state machine + ADC sequencer + frequency processing
+    --
+    --  Flow:  IDLE → RUNNING (1024 ADC conversions)
+    --              → PROCESSING (DC offset → zero-crossing scan → divide)
+    --              → DONE (results readable)
+    -- =================================================================
+    process (clk, resetn)
+        variable v_samp     : unsigned(11 downto 0);
+        variable v_thresh_h : unsigned(12 downto 0);
+        variable v_thresh_l : signed(12 downto 0);
+        variable v_step1    : unsigned(32 downto 0);  -- CLK_FREQ/10 * cycles (33 bits)
+        variable v_num      : unsigned(39 downto 0);  -- v_step1 * 100         (40 bits)
+        variable v_denom    : unsigned(25 downto 0);  -- rate_divider * span   (26 bits)
+        variable v_rem      : unsigned(47 downto 0);  -- divider working var
+    begin
+        if resetn = '0' then
+            state           <= IDLE;
+            adc_sequence    <= SEQ_IDLE;
+            adc_start       <= '0';
+            write_pointer   <= (others => '0');
+            read_pointer    <= (others => '0');
+            sample_count    <= (others => '0');
+
+            proc_state      <= P_IDLE;
+            scan_index      <= (others => '0');
+            sample_sum      <= (others => '0');
+            dc_offset       <= (others => '0');
+            is_above        <= '0';
+            crossing_count  <= (others => '0');
+            first_cross_idx <= (others => '0');
+            last_cross_idx  <= (others => '0');
+            thresh_high     <= (others => '0');
+            thresh_low      <= (others => '0');
+
+            div_numerator   <= (others => '0');
+            div_denominator <= (others => '0');
+            div_quotient    <= (others => '0');
+            div_remainder   <= (others => '0');
+            div_counter     <= 0;
+
+            freq_result      <= (others => '0');
+            span_result      <= (others => '0');
+            crossings_result <= (others => '0');
+
+        elsif rising_edge(clk) then
+
+            -- ===========================================================
+            --  Clear command (highest priority)
+            -- ===========================================================
+            if clear_buffer = '1' then
+                state           <= IDLE;
+                adc_sequence    <= SEQ_IDLE;
+                adc_start       <= '0';
+                write_pointer   <= (others => '0');
+                read_pointer    <= (others => '0');
+                sample_count    <= (others => '0');
+                proc_state      <= P_IDLE;
+                freq_result      <= (others => '0');
+                span_result      <= (others => '0');
+                crossings_result <= (others => '0');
+            end if;
+
+            -- ===========================================================
+            --  Start capture
+            -- ===========================================================
+            if start_capture = '1' and state = IDLE then
+                state            <= RUNNING;
+                write_pointer    <= (others => '0');
+                read_pointer     <= (others => '0');
+                sample_count     <= (others => '0');
+                proc_state       <= P_IDLE;
+                freq_result      <= (others => '0');
+                span_result      <= (others => '0');
+                crossings_result <= (others => '0');
+            end if;
+
+            -- ===========================================================
+            --  Read-pointer auto-increment (DONE state)
+            -- ===========================================================
+            if data_read_select = '1' and state = DONE then
+                if read_pointer < sample_count then
+                    read_pointer <= read_pointer + 1;
+                end if;
+            end if;
+
+            -- ===========================================================
+            --  ADC conversion sequencer
+            -- ===========================================================
+            case adc_sequence is
+                when SEQ_IDLE =>
+                    adc_start <= '0';
+                    if state = RUNNING and sample_tick = '1' then
+                        adc_sequence <= SEQ_START;
+                    end if;
+
+                when SEQ_START =>
+                    adc_start <= '1';
+                    if adc_busy = '1' then
+                        adc_start    <= '0';
+                        adc_sequence <= SEQ_WAIT;
+                    end if;
+
+                when SEQ_WAIT =>
+                    adc_start <= '0';
+                    if adc_busy = '0' then
+                        adc_sequence <= SEQ_STORE;
+                    end if;
+
+                when SEQ_STORE =>
+                    sample_buffer(to_integer(write_pointer)) <= "0000" & adc_data;
+                    write_pointer <= write_pointer + 1;
+                    sample_count  <= sample_count + 1;
+                    adc_sequence  <= SEQ_IDLE;
+
+                    if write_pointer = 1023 then
+                        state <= PROCESSING;
+                    end if;
+            end case;
+
+            -- ===========================================================
+            --  FREQUENCY DETECTION STATE MACHINE
+            -- ===========================================================
+            case proc_state is
+
+                -- -------------------------------------------------------
+                --  P_IDLE: wait until main state enters PROCESSING
+                -- -------------------------------------------------------
+                when P_IDLE =>
+                    if state = PROCESSING then
+                        scan_index <= (others => '0');
+                        sample_sum <= (others => '0');
+                        proc_state <= P_SUM;
+                    end if;
+
+                -- -------------------------------------------------------
+                --  P_SUM: pass 1 – accumulate sum of all 1024 samples
+                --         to determine DC offset.  (1024 clock cycles)
+                -- -------------------------------------------------------
+                when P_SUM =>
+                    v_samp := unsigned(sample_buffer(to_integer(scan_index))(11 downto 0));
+                    sample_sum <= sample_sum + resize(v_samp, 22);
+
+                    if scan_index = 1023 then
+                        proc_state <= P_AVG;
+                    else
+                        scan_index <= scan_index + 1;
+                    end if;
+
+                -- -------------------------------------------------------
+                --  P_AVG: DC offset = sum >> 10  (÷ 1024)
+                --         Compute Schmitt-trigger thresholds with clamping
+                -- -------------------------------------------------------
+                when P_AVG =>
+                    dc_offset <= sample_sum(21 downto 10);
+
+                    -- High threshold = dc_offset + HYSTERESIS, clamp at 4095
+                    v_thresh_h := resize(sample_sum(21 downto 10), 13)
+                                  + to_unsigned(HYSTERESIS, 13);
+                    if v_thresh_h > 4095 then
+                        thresh_high <= to_unsigned(4095, 12);
+                    else
+                        thresh_high <= v_thresh_h(11 downto 0);
+                    end if;
+
+                    -- Low threshold = dc_offset – HYSTERESIS, clamp at 0
+                    v_thresh_l := signed(resize(sample_sum(21 downto 10), 13))
+                                  - to_signed(HYSTERESIS, 13);
+                    if v_thresh_l < 0 then
+                        thresh_low <= to_unsigned(0, 12);
+                    else
+                        thresh_low <= unsigned(v_thresh_l(11 downto 0));
+                    end if;
+
+                    -- Prepare pass 2
+                    scan_index      <= (others => '0');
+                    crossing_count  <= (others => '0');
+                    first_cross_idx <= (others => '0');
+                    last_cross_idx  <= (others => '0');
+                    proc_state      <= P_SCAN_INIT;
+
+                -- -------------------------------------------------------
+                --  P_SCAN_INIT: read sample[0], initialise Schmitt state
+                -- -------------------------------------------------------
+                when P_SCAN_INIT =>
+                    v_samp := unsigned(sample_buffer(0)(11 downto 0));
+                    if v_samp >= dc_offset then
+                        is_above <= '1';
+                    else
+                        is_above <= '0';
+                    end if;
+                    scan_index <= to_unsigned(1, 10);
+                    proc_state <= P_SCAN;
+
+                -- -------------------------------------------------------
+                --  P_SCAN: pass 2 – detect rising zero crossings using
+                --          Schmitt trigger with hysteresis.  A rising
+                --          crossing is recorded when the signal transitions
+                --          from below thresh_low to above thresh_high.
+                --          (1023 clock cycles)
+                -- -------------------------------------------------------
+                when P_SCAN =>
+                    v_samp := unsigned(
+                        sample_buffer(to_integer(scan_index))(11 downto 0));
+
+                    if is_above = '1' then
+                        -- Currently above midline → check for fall below low threshold
+                        if v_samp < thresh_low then
+                            is_above <= '0';
+                        end if;
+                    else
+                        -- Currently below midline → check for rise above high threshold
+                        if v_samp >= thresh_high then
+                            is_above <= '1';
+                            -- === RISING CROSSING DETECTED ===
+                            crossing_count <= crossing_count + 1;
+                            last_cross_idx <= scan_index;
+                            if crossing_count = 0 then
+                                first_cross_idx <= scan_index;
+                            end if;
+                        end if;
+                    end if;
+
+                    if scan_index = 1023 then
+                        proc_state <= P_CALC;
+                    else
+                        scan_index <= scan_index + 1;
+                    end if;
+
+                -- -------------------------------------------------------
+                --  P_CALC: prepare divider operands
+                --
+                --    freq_tenths = CLK_FREQ × 10 × full_cycles
+                --                / (rate_divider × sample_span)
+                --
+                --    Multiplication is split to avoid overflow:
+                --      step1 = (CLK_FREQ / 10) × full_cycles   (33 bits max)
+                --      num   = step1 × 100                      (40 bits max)
+                --      denom = rate_divider × span              (26 bits max)
+                --
+                --    Net effect: (CLK_FREQ/10) × 100 = CLK_FREQ × 10  ✓
+                -- -------------------------------------------------------
+                when P_CALC =>
+                    crossings_result <= std_logic_vector(resize(crossing_count, 16));
+
+                    if crossing_count < 2 then
+                        -- Fewer than 2 crossings → cannot determine frequency
+                        freq_result <= (others => '0');
+                        span_result <= (others => '0');
+                        proc_state  <= P_FINISH;
+                    else
+                        -- Numerator
+                        v_step1 := to_unsigned(CLK_FREQ / 10, 23)
+                                   * resize(crossing_count - 1, 10);
+                        v_num   := v_step1 * to_unsigned(100, 7);
+                        div_numerator <= resize(v_num, 48);
+
+                        -- Denominator
+                        v_denom := rate_divider
+                                   * resize(last_cross_idx - first_cross_idx, 10);
+                        div_denominator <= resize(v_denom, 48);
+
+                        -- Store span for the SPAN register
+                        span_result <= std_logic_vector(resize(
+                            last_cross_idx - first_cross_idx, 16));
+
+                        -- Initialise divider
+                        div_quotient  <= (others => '0');
+                        div_remainder <= (others => '0');
+                        div_counter   <= 47;
+                        proc_state    <= P_DIV;
+                    end if;
+
+                -- -------------------------------------------------------
+                --  P_DIV: 48-cycle restoring binary long division
+                --
+                --    Each cycle:
+                --      remainder = (remainder << 1) | numerator[counter]
+                --      if remainder >= denominator then
+                --          remainder -= denominator
+                --          quotient[counter] = 1
+                -- -------------------------------------------------------
+                when P_DIV =>
+                    -- Shift remainder left and bring in the next bit of the numerator
+                    v_rem    := shift_left(div_remainder, 1);
+                    v_rem(0) := div_numerator(div_counter);
+
+                    -- Trial subtraction
+                    if v_rem >= div_denominator then
+                        div_remainder             <= v_rem - div_denominator;
+                        div_quotient(div_counter) <= '1';
+                    else
+                        div_remainder             <= v_rem;
+                        div_quotient(div_counter) <= '0';
+                    end if;
+
+                    if div_counter = 0 then
+                        proc_state <= P_STORE;
+                    else
+                        div_counter <= div_counter - 1;
+                    end if;
+
+                -- -------------------------------------------------------
+                --  P_STORE: latch frequency result (clamp to 16 bits)
+                --    Max representable = 6553.5 Hz — well above tuner range
+                -- -------------------------------------------------------
+                when P_STORE =>
+                    if div_quotient(47 downto 16) /= x"00000000" then
+                        freq_result <= x"FFFF";   -- overflow clamp
+                    else
+                        freq_result <= std_logic_vector(div_quotient(15 downto 0));
+                    end if;
+                    proc_state <= P_FINISH;
+
+                -- -------------------------------------------------------
+                --  P_FINISH: processing complete → DONE
+                -- -------------------------------------------------------
+                when P_FINISH =>
+                    state        <= DONE;
+                    read_pointer <= (others => '0');
+                    proc_state   <= P_IDLE;
+
+            end case;
+
+        end if;  -- rising_edge
+    end process;
+
+end a;
